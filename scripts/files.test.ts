@@ -206,3 +206,18 @@ test("Files uses guest shell only for WSL or remote folders on Windows", async (
     }
   }
 });
+
+test("Files copy menu starts with nothing selected, so hovering does not light the first item", () => {
+  const loadFiles = (menu: unknown) => new Function("View", "props", `${source.replace(/^import .*;$/gm, "").replace("export default class", "class")}; return Files;`)(
+    class {}, () => menu,
+  );
+  const Files = loadFiles({ menu: { root: "/home/me/proj", rel: "src/a.ts", name: "a.ts" }, overlay: "overlay-1" });
+  const files = new Files();
+  files.init({}, { focus_handle: () => ({ focus() {} }) });
+  expect(files.menuAt).toBe(-1);
+  expect(menuItems(files.menu).map(item => item[0])).toEqual(["Copy path", "Copy relative path", "Copy name"]);
+  // A file at the top of the folder has no folder part: both items hold its name.
+  expect(menuItems({ root: "/home/me/proj", rel: "README.md", name: "README.md" }).map(item => item[1])).toEqual([
+    "/home/me/proj/README.md", "README.md", "README.md",
+  ]);
+});

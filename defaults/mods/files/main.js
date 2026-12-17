@@ -101,7 +101,8 @@ export default class Files extends View {
   init(_props, cx) {
     if (props()?.menu) {
       this.menu = props().menu;
-      this.menuAt = 0;
+      // Nothing is selected until the pointer or an arrow key picks an item.
+      this.menuAt = -1;
       this.menuToken = 0;
       this.copiedItem = -1;
       this.overlay = props().overlay;
@@ -292,8 +293,8 @@ export default class Files extends View {
     const t = theme(), items = menuItems(this.menu);
     return v_flex().id("files-menu").track_focus(this.handle).w_full().min_h(0).p(5).bg(t.popover).text_size(12.8)
       .on_key_down((e, cx) => {
-        if (e.key === "down") this.menuAt = (this.menuAt + 1) % items.length;
-        else if (e.key === "up") this.menuAt = (this.menuAt + items.length - 1) % items.length;
+        if (e.key === "down") this.menuAt = this.menuAt < 0 ? 0 : (this.menuAt + 1) % items.length;
+        else if (e.key === "up") this.menuAt = this.menuAt < 0 ? items.length - 1 : (this.menuAt + items.length - 1) % items.length;
         else if (e.key === "enter") this.chooseMenuItem(this.menuAt, cx);
         else if (e.key === "escape") closeOverlay(this.overlay);
         else return;
@@ -301,10 +302,16 @@ export default class Files extends View {
       })
       .children(items.map((it, i) => h_flex().id(`file-menu-${i}`).h(31).px(8).gap(9).rounded(7).items_center()
         .text_color(t.foreground).tooltip(it[1])
+        // The highlight follows the pointer, so the first item is not lit while
+        // the pointer rests on a later one.
+        .on_hover((hovered, cx) => { if (hovered && this.menuAt !== i) { this.menuAt = i; cx.notify(); } })
         .when(i === this.menuAt, el => el.bg(t.selected))
         .hover(s => s.bg(t.hover))
         .on_click((_e, cx) => { cx.stop_propagation(); this.chooseMenuItem(i, cx); })
         .child(div().flex_1().child(this.copiedItem === i ? "Copied" : it[0]))
+        // The exact text it copies: a file at the top of the folder shows its
+        // name here for both "relative path" and "name", which is the truth.
+        .child(div().flex_none().max_w(120).truncate().text_size(11).text_color(t.dim).child(it[1]))
         .when(this.copiedItem === i, el => el.child(div().text_size(11).text_color(t.dim).child("✓")))));
   }
 
