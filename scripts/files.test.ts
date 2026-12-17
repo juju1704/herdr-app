@@ -221,3 +221,66 @@ test("Files copy menu starts with nothing selected, so hovering does not light t
     "/home/me/proj/README.md", "README.md", "README.md",
   ]);
 });
+
+test("Files copies every selected row, one path per line", () => {
+  expect(menuItems({ root: "/home/me/proj", rels: ["src/a.ts", "docs/b.md"] }).map(item => item[1])).toEqual([
+    "/home/me/proj/src/a.ts\n/home/me/proj/docs/b.md",
+    "src/a.ts\ndocs/b.md",
+    "a.ts\nb.md",
+  ]);
+  expect(menuItems({ root: "C:\\Users\\me\\proj", rels: ["src/a.ts", "docs/b.md"] }).map(item => item[1])).toEqual([
+    "C:\\Users\\me\\proj\\src\\a.ts\nC:\\Users\\me\\proj\\docs\\b.md",
+    "src\\a.ts\ndocs\\b.md",
+    "a.ts\nb.md",
+  ]);
+  // One row keeps the single-item labels.
+  expect(menuItems({ root: "/home/me/proj", rel: "src/a.ts", name: "a.ts" }).map(item => item[0])).toEqual([
+    "Copy path", "Copy relative path", "Copy name",
+  ]);
+});
+
+test("Files selects rows with Ctrl-click, without opening them", () => {
+  // A chainable stand-in for the element builder, recording each row's handlers.
+  const clicks = new Map<string, (event: any, cx: any) => void>();
+  const rightClicks = new Map<string, (event: any, cx: any) => void>();
+  const el = (id?: string): any => new Proxy({}, {
+    get(_target, prop) {
+      if (prop === "id") return (value: string) => el(value);
+      if (prop === "when") return (on: any, build: any) => { if (on) build(el(id)); return el(id); };
+      if (prop === "on_click") return (handler: any) => { if (id) clicks.set(id, handler); return el(id); };
+      if (prop === "on_mouse_down") return (_button: string, handler: any) => { if (id) rightClicks.set(id, handler); return el(id); };
+      return () => el(id);
+    },
+  });
+  const overlays: any[] = [];
+  const Files = new Function("View", "h_flex", "div", "svg", "openOverlay", `${source.replace(/^import .*;$/gm, "").replace("export default class", "class")}; return Files;`)(
+    class {}, el, el, el, (value: any) => overlays.push(value),
+  );
+  const files = new Files();
+  files.root = "/proj";
+  files.folders = new Set();
+  files.marks = {};
+  files.selected = new Set();
+  files.entries = new Map([["", [{ name: "a.ts", dir: false }, { name: "b.md", dir: false }, { name: "src", dir: true }]]]);
+  const notes: number[] = [];
+  const cx: any = { notify: () => notes.push(1), spawn: () => {}, write_to_clipboard: () => {}, stop_propagation: () => {} };
+  files.rows("", 0, [], { hover: 0, selected: 0 });
+
+  const ctrl = { modifiers: { control: true, platform: false } };
+  clicks.get("file-a.ts")!(ctrl, cx);
+  clicks.get("file-src")!(ctrl, cx);
+  clicks.get("file-b.md")!(ctrl, cx);
+  clicks.get("file-b.md")!(ctrl, cx);
+  expect([...files.selected]).toEqual(["a.ts", "src"]);
+  expect(files.file).toBeUndefined();
+  expect(notes.length).toBe(4);
+
+  // A right-click inside the selection copies all of it; elsewhere, just that row.
+  rightClicks.get("file-a.ts")!({}, cx);
+  rightClicks.get("file-b.md")!({}, cx);
+  expect(overlays.map(overlay => overlay.props.menu.rels)).toEqual([["a.ts", "src"], ["b.md"]]);
+
+  // A plain click clears the selection first, then opens the row as before.
+  clicks.get("file-b.md")!({ modifiers: { control: false, platform: false } }, cx);
+  expect(files.selected.size).toBe(0);
+});

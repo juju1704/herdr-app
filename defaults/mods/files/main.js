@@ -62,11 +62,15 @@ function absolutePath(root, path) {
   return root.endsWith("/") || root.endsWith("\\") ? root + tail : root + slash + tail;
 }
 const relativePath = (root, path) => slashOf(root ?? "") === "\\" ? path.replaceAll("/", "\\") : path;
+const nameOf = path => path.split(/[\\/]/).pop();
 function menuItems(menu) {
+  // A right-click inside the selection copies all of it; anywhere else, that row.
+  const rels = menu.rels?.length ? menu.rels : [menu.rel];
+  const preview = rels.length > 1 ? `${rels.length} paths` : rels[0];
   return [
-    ["Copy path", absolutePath(menu.root, menu.rel), menu.rel],
-    ["Copy relative path", relativePath(menu.root, menu.rel), menu.rel],
-    ["Copy name", menu.name, menu.rel],
+    ["Copy path", rels.map(rel => absolutePath(menu.root, rel)).join("\n"), preview],
+    ["Copy relative path", rels.map(rel => relativePath(menu.root, rel)).join("\n"), preview],
+    ["Copy name", rels.map(nameOf).join("\n"), preview],
   ];
 }
 const LANG = { ts: "js", tsx: "js", mts: "js", cts: "js", jsx: "js", mjs: "js", toml: "yaml", jsonc: "json", svelte: "html", vue: "html" };
@@ -112,6 +116,8 @@ export default class Files extends View {
     }
     this.saved = new Map();
     this.entries = new Map(); this.folders = new Set(); this.pending = new Set(); this.marks = {};
+    // Ctrl-click adds to this set; copying with a right-click takes all of it.
+    this.selected = new Set();
     this.refresh(cx);
     cx.timer.every(500, cx => this.refreshIfDue(cx));
   }
@@ -171,7 +177,7 @@ export default class Files extends View {
       }
       const saved = this.saved.get(next);
       this.context = { key: next, cwd, on, dirtyAt: 0 }; this.root = cwd; this.on = on; this.entries = new Map(); this.folders = new Set(saved?.folders);
-      this.pending = new Set(); this.marks = {}; this.show(null); this.error = null; this.limited = false;
+      this.pending = new Set(); this.marks = {}; this.selected = new Set(); this.show(null); this.error = null; this.limited = false;
       this.loading = false;
       if (saved?.file) this.show(saved.file, cx);
     }
@@ -272,7 +278,14 @@ export default class Files extends View {
   openMenu(path, name, cx) {
     cx.stop_propagation();
     if (!this.root) return;
-    openOverlay({ mod: "files", kind: "popup", width: 210, props: { menu: { root: this.root, rel: path, name } } });
+    const rels = this.selected.has(path) && this.selected.size > 1 ? [...this.selected] : [path];
+    openOverlay({ mod: "files", kind: "popup", width: 240, props: { menu: { root: this.root, rel: path, name, rels } } });
+  }
+
+  select(path, cx) {
+    if (this.selected.has(path)) this.selected.delete(path);
+    else this.selected.add(path);
+    cx.notify();
   }
 
   chooseMenuItem(index, cx) {
@@ -340,7 +353,13 @@ export default class Files extends View {
       if (out.length >= TOTAL) break;
       const path = prefix ? `${prefix}/${entry.name}` : entry.name, open = this.folders.has(path), mark = this.marks[under(this.root, path)];
       out.push(h_flex().id(`file-${path}`).h(28).flex_none().pl(8 + depth * 18).pr(8).gap(7).items_center().rounded(7).cursor_pointer().hover(s => s.bg(t.hover))
-        .on_click((_e, cx) => entry.dir ? this.toggle(path, cx) : this.show(path, cx))
+        .when(this.selected.has(path), el => el.bg(t.selected))
+        .on_click((e, cx) => {
+          // Ctrl on Linux and Windows, Command on macOS: pick this row, open nothing.
+          if (e.modifiers?.control || e.modifiers?.platform) return this.select(path, cx);
+          if (this.selected.size) { this.selected.clear(); cx.notify(); }
+          return entry.dir ? this.toggle(path, cx) : this.show(path, cx);
+        })
         .on_mouse_down("right", (_e, cx) => this.openMenu(path, entry.name, cx))
         .child(entry.dir ? svg(`mods/files/chevron-${open ? "down" : "right"}.svg`).size(12).flex_none().text_color(t.dim) : div().w(12).flex_none())
         .child(svg(`mods/files/${entry.dir ? "folder" : "file"}.svg`).size(14).flex_none().text_color(t.muted))
@@ -365,7 +384,7 @@ export default class Files extends View {
         .when(!bare, el => el.border_b(1).border_color(t.border))
         .when(Boolean(this.file), el => el.child(div().id("files-back").w(20).cursor_pointer().text_color(t.muted).on_click((_e, cx) => { this.show(null); cx.notify(); }).child("←")))
         .child((bare ? div().font_medium() : div().font_semibold()).child("Files"))
-        .child(div().flex_1().min_w(0).truncate().text_right().text_size(bare ? 12.5 : 12).text_color(t.dim).child(this.file ?? this.root?.split(/[\\/]/).pop() ?? ""))
+        .child(div().flex_1().min_w(0).truncate().text_right().text_size(bare ? 12.5 : 12).text_color(t.dim).child(this.selected.size > 1 ? `${this.selected.size} selected` : this.file ?? this.root?.split(/[\\/]/).pop() ?? ""))
         .when(Boolean(this.file), el => el.child(div().id("files-copy-path").flex_none().px(7).py(3).rounded(5).text_size(11)
           .text_color(this.copied?.path === this.file ? t.ansi2 : t.muted).cursor_pointer()
           .tooltip(absolutePath(this.root, this.file)).hover(s => s.bg(t.hover).text_color(t.foreground))
