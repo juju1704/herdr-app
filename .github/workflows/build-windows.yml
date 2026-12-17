@@ -46,7 +46,7 @@ jobs:
       - name: Windows build dependencies
         run: echo "LIBCLANG_PATH=C:\\Program Files\\LLVM\\bin" >> "$GITHUB_ENV"
       - name: Build and pack
-        run: scripts/package windows-x86_64
+        run: scripts/package x86_64-pc-windows-msvc
       - uses: actions/upload-artifact@v4
         with:
           name: herdr-app-windows-x86_64
