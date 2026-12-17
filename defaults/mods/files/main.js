@@ -1,7 +1,7 @@
 // A lazy file browser for the focused pane's folder, with bounded read-only previews.
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, Editor, EditorState } from "gpui-base";
-import { spaces, panes, focused, exec, readTextFile, watchFolder, theme, settings, window, props } from "herdr";
+import { spaces, panes, focused, exec, readTextFile, watchFolder, theme, settings, window, props, openOverlay, closeOverlay } from "herdr";
 
 // The panels share data in one VM, but their host tasks belong to separate copies.
 const scans = globalThis[Symbol.for("herdr.repoStatus.v2")] ??= new Map();
@@ -55,6 +55,20 @@ function location() {
 }
 const key = () => JSON.stringify(location());
 const under = (root, path) => `${root.endsWith("/") ? root : root + "/"}${path}`;
+const slashOf = root => root.includes("\\") && !root.startsWith("/") ? "\\" : "/";
+function absolutePath(root, path) {
+  if (!root) return path;
+  const slash = slashOf(root), tail = slash === "\\" ? path.replaceAll("/", "\\") : path;
+  return root.endsWith("/") || root.endsWith("\\") ? root + tail : root + slash + tail;
+}
+const relativePath = (root, path) => slashOf(root ?? "") === "\\" ? path.replaceAll("/", "\\") : path;
+function menuItems(menu) {
+  return [
+    ["Copy path", absolutePath(menu.root, menu.rel), menu.rel],
+    ["Copy relative path", relativePath(menu.root, menu.rel), menu.rel],
+    ["Copy name", menu.name, menu.rel],
+  ];
+}
 const LANG = { ts: "js", tsx: "js", mts: "js", cts: "js", jsx: "js", mjs: "js", toml: "yaml", jsonc: "json", svelte: "html", vue: "html" };
 const PER_FOLDER = 500, TOTAL = 5000;
 
@@ -85,6 +99,16 @@ async function directory(path, on) {
 
 export default class Files extends View {
   init(_props, cx) {
+    if (props()?.menu) {
+      this.menu = props().menu;
+      this.menuAt = 0;
+      this.menuToken = 0;
+      this.copiedItem = -1;
+      this.overlay = props().overlay;
+      this.handle = cx.focus_handle();
+      this.handle.focus();
+      return;
+    }
     this.saved = new Map();
     this.entries = new Map(); this.folders = new Set(); this.pending = new Set(); this.marks = {};
     this.refresh(cx);
@@ -231,6 +255,59 @@ export default class Files extends View {
     cx.notify();
   }
 
+  copyPath(path, cx, kind = "path") {
+    const text = kind === "relative" ? relativePath(this.root, path) : kind === "name" ? path.split("/").pop() : absolutePath(this.root, path);
+    cx.write_to_clipboard(text);
+    const token = {};
+    this.copied = { path, token };
+    cx.notify();
+    cx.spawn(async cx => {
+      await cx.sleep(1500);
+      if (this.copied?.token === token) { this.copied = null; cx.notify(); }
+    });
+    return text;
+  }
+
+  openMenu(path, name, cx) {
+    cx.stop_propagation();
+    if (!this.root) return;
+    openOverlay({ mod: "files", kind: "popup", width: 210, props: { menu: { root: this.root, rel: path, name } } });
+  }
+
+  chooseMenuItem(index, cx) {
+    const item = menuItems(this.menu)[index];
+    if (!item) return;
+    cx.write_to_clipboard(item[1]);
+    this.copiedItem = index;
+    cx.notify();
+    const token = ++this.menuToken;
+    const overlay = this.overlay;
+    cx.spawn(async cx => {
+      await cx.sleep(650);
+      if (this.menuToken === token) closeOverlay(overlay);
+    });
+  }
+
+  renderMenu(cx) {
+    const t = theme(), items = menuItems(this.menu);
+    return v_flex().id("files-menu").track_focus(this.handle).w_full().min_h(0).p(5).bg(t.popover).text_size(12.8)
+      .on_key_down((e, cx) => {
+        if (e.key === "down") this.menuAt = (this.menuAt + 1) % items.length;
+        else if (e.key === "up") this.menuAt = (this.menuAt + items.length - 1) % items.length;
+        else if (e.key === "enter") this.chooseMenuItem(this.menuAt, cx);
+        else if (e.key === "escape") closeOverlay(this.overlay);
+        else return;
+        cx.stop_propagation(); cx.notify();
+      })
+      .children(items.map((it, i) => h_flex().id(`file-menu-${i}`).h(31).px(8).gap(9).rounded(7).items_center()
+        .text_color(t.foreground).tooltip(it[1])
+        .when(i === this.menuAt, el => el.bg(t.selected))
+        .hover(s => s.bg(t.hover))
+        .on_click((_e, cx) => { cx.stop_propagation(); this.chooseMenuItem(i, cx); })
+        .child(div().flex_1().child(this.copiedItem === i ? "Copied" : it[0]))
+        .when(this.copiedItem === i, el => el.child(div().text_size(11).text_color(t.dim).child("✓")))));
+  }
+
   show(path, cx) {
     this.code?.release(); this.code = null; this.file = path; this.fileError = null;
     if (!path || !cx) return;
@@ -257,6 +334,7 @@ export default class Files extends View {
       const path = prefix ? `${prefix}/${entry.name}` : entry.name, open = this.folders.has(path), mark = this.marks[under(this.root, path)];
       out.push(h_flex().id(`file-${path}`).h(28).flex_none().pl(8 + depth * 18).pr(8).gap(7).items_center().rounded(7).cursor_pointer().hover(s => s.bg(t.hover))
         .on_click((_e, cx) => entry.dir ? this.toggle(path, cx) : this.show(path, cx))
+        .on_mouse_down("right", (_e, cx) => this.openMenu(path, entry.name, cx))
         .child(entry.dir ? svg(`mods/files/chevron-${open ? "down" : "right"}.svg`).size(12).flex_none().text_color(t.dim) : div().w(12).flex_none())
         .child(svg(`mods/files/${entry.dir ? "folder" : "file"}.svg`).size(14).flex_none().text_color(t.muted))
         .child(div().flex_1().min_w(0).truncate().child(entry.name))
@@ -267,6 +345,7 @@ export default class Files extends View {
   }
 
   render(cx) {
+    if (this.menu) return this.renderMenu(cx);
     if (key() !== this.context?.key) this.refresh(cx);
     else this.refreshIfDue(cx);
     const t = theme();
@@ -279,7 +358,12 @@ export default class Files extends View {
         .when(!bare, el => el.border_b(1).border_color(t.border))
         .when(Boolean(this.file), el => el.child(div().id("files-back").w(20).cursor_pointer().text_color(t.muted).on_click((_e, cx) => { this.show(null); cx.notify(); }).child("←")))
         .child((bare ? div().font_medium() : div().font_semibold()).child("Files"))
-        .child(div().flex_1().min_w(0).truncate().text_right().text_size(bare ? 12.5 : 12).text_color(t.dim).child(this.file ?? this.root?.split(/[\\/]/).pop() ?? "")))
+        .child(div().flex_1().min_w(0).truncate().text_right().text_size(bare ? 12.5 : 12).text_color(t.dim).child(this.file ?? this.root?.split(/[\\/]/).pop() ?? ""))
+        .when(Boolean(this.file), el => el.child(div().id("files-copy-path").flex_none().px(7).py(3).rounded(5).text_size(11)
+          .text_color(this.copied?.path === this.file ? t.ansi2 : t.muted).cursor_pointer()
+          .tooltip(absolutePath(this.root, this.file)).hover(s => s.bg(t.hover).text_color(t.foreground))
+          .on_click((_e, cx) => { cx.stop_propagation(); this.copyPath(this.file, cx); })
+          .child(this.copied?.path === this.file ? "Copied" : "Copy path"))))
       .when(!this.file, el => el.child(v_flex().id("files-tree").flex_1().min_h(0).overflow_y_scrollbar().p(6).children(this.rows("", 0, [], t))
         .when(Boolean(this.error) || !this.entries.get("")?.length, el => el.child(div().p(8).text_size(12).text_color(t.dim).child(this.error || (this.loading ? "Loading files…" : this.root ? "No files" : "No folder"))))
         .when(this.limited, el => el.child(div().p(8).text_size(11).text_color(t.dim).child("File list limited to 500 entries per folder and 5,000 total")))))

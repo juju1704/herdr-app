@@ -6,6 +6,8 @@ import { join } from "node:path";
 const source = await readFile(new URL("../defaults/mods/files/main.js", import.meta.url), "utf8");
 const directorySource = source.slice(source.indexOf("async function directory("), source.indexOf("\nexport default class"));
 const loadDirectory = (exec: Function, platform: string, settings = {}) => new Function("exec", "window", "settings", `${directorySource}; return directory;`)(exec, () => ({ platform }), () => settings);
+const pathSource = source.slice(source.indexOf("const slashOf"), source.indexOf("\nconst LANG"));
+const { absolutePath, relativePath, menuItems } = new Function(`${pathSource}; return { absolutePath, relativePath, menuItems };`)();
 const directory = loadDirectory(
   async (command: string, args: string[]) => {
     // Hidden like the app's spawns: a visible console would give PowerShell UTF-8 and hide code page bugs.
@@ -15,6 +17,44 @@ const directory = loadDirectory(
   },
   process.platform === "win32" ? "windows" : process.platform,
 );
+
+test("Files copies native absolute, relative and display-only paths", () => {
+  expect(absolutePath("/", "etc/hosts")).toBe("/etc/hosts");
+  expect(absolutePath("/home/me/proj", "src/a.ts")).toBe("/home/me/proj/src/a.ts");
+  expect(absolutePath("/home/me/proj/", "src/a.ts")).toBe("/home/me/proj/src/a.ts");
+  expect(absolutePath("/tmp/a\\b", "x.txt")).toBe("/tmp/a\\b/x.txt");
+  expect(absolutePath("C:\\Users\\me\\proj", "src/a.ts")).toBe("C:\\Users\\me\\proj\\src\\a.ts");
+  expect(absolutePath("C:\\Users\\me\\proj\\", "src/a.ts")).toBe("C:\\Users\\me\\proj\\src\\a.ts");
+  expect(absolutePath("\\\\server\\share\\proj", "src/a.ts")).toBe("\\\\server\\share\\proj\\src\\a.ts");
+  expect(relativePath("C:\\Users\\me\\proj", "src/a.ts")).toBe("src\\a.ts");
+  expect(relativePath("/home/me/proj", "src/a.ts")).toBe("src/a.ts");
+  expect(menuItems({ root: "/home/me/proj", rel: "src/a.ts", name: "a.ts" }).map(item => item[1])).toEqual([
+    "/home/me/proj/src/a.ts", "src/a.ts", "a.ts",
+  ]);
+});
+
+test("Files copies the previewed path from its context root", async () => {
+  const Files = new Function("View", "readTextFile", `${source.replace(/^import .*;$/gm, "").replace("export default class", "class")}; return Files;`)(
+    class {}, async () => null,
+  );
+  const files = new Files();
+  files.root = "C:\\Users\\me\\proj";
+  files.file = "src/a.ts";
+  const copied: string[] = [], pending: Promise<void>[] = [];
+  const cx = {
+    write_to_clipboard: (text: string) => { copied.push(text); },
+    notify() {},
+    spawn: (body: (cx: { notify(): void; sleep(): Promise<void> }) => Promise<void>) => {
+      pending.push(body({ notify() {}, sleep: async () => {} }));
+    },
+  };
+  files.copyPath(files.file, cx);
+  files.copyPath(files.file, cx, "relative");
+  files.copyPath(files.file, cx, "name");
+  expect(copied).toEqual(["C:\\Users\\me\\proj\\src\\a.ts", "src\\a.ts", "a.ts"]);
+  await Promise.all(pending);
+  expect(files.copied).toBeNull();
+});
 
 test("Files previews guest files under / without constructing a UNC path", async () => {
   const reads: string[] = [];
