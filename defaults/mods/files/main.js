@@ -63,14 +63,16 @@ function absolutePath(root, path) {
 }
 const relativePath = (root, path) => slashOf(root ?? "") === "\\" ? path.replaceAll("/", "\\") : path;
 const nameOf = path => path.split(/[\\/]/).pop();
+const primaryModifier = e => window()?.platform === "macos" ? e.modifiers?.platform : e.modifiers?.control;
 function menuItems(menu) {
   // A right-click inside the selection copies all of it; anywhere else, that row.
   const rels = menu.rels?.length ? menu.rels : [menu.rel];
-  const preview = rels.length > 1 ? `${rels.length} paths` : rels[0];
+  const many = rels.length > 1, preview = many ? `${rels.length} paths` : rels[0];
+  const labels = many ? ["Copy paths", "Copy relative paths", "Copy names"] : ["Copy path", "Copy relative path", "Copy name"];
   return [
-    ["Copy path", rels.map(rel => absolutePath(menu.root, rel)).join("\n"), preview],
-    ["Copy relative path", rels.map(rel => relativePath(menu.root, rel)).join("\n"), preview],
-    ["Copy name", rels.map(nameOf).join("\n"), preview],
+    [labels[0], rels.map(rel => absolutePath(menu.root, rel)).join("\n"), preview],
+    [labels[1], rels.map(rel => relativePath(menu.root, rel)).join("\n"), preview],
+    [labels[2], rels.map(nameOf).join("\n"), preview],
   ];
 }
 const LANG = { ts: "js", tsx: "js", mts: "js", cts: "js", jsx: "js", mjs: "js", toml: "yaml", jsonc: "json", svelte: "html", vue: "html" };
@@ -118,6 +120,8 @@ export default class Files extends View {
     this.entries = new Map(); this.folders = new Set(); this.pending = new Set(); this.marks = {};
     // Ctrl-click adds to this set; copying with a right-click takes all of it.
     this.selected = new Set();
+    this.anchor = null;
+    this.handle = cx.focus_handle();
     this.refresh(cx);
     cx.timer.every(500, cx => this.refreshIfDue(cx));
   }
@@ -177,7 +181,7 @@ export default class Files extends View {
       }
       const saved = this.saved.get(next);
       this.context = { key: next, cwd, on, dirtyAt: 0 }; this.root = cwd; this.on = on; this.entries = new Map(); this.folders = new Set(saved?.folders);
-      this.pending = new Set(); this.marks = {}; this.selected = new Set(); this.show(null); this.error = null; this.limited = false;
+      this.pending = new Set(); this.marks = {}; this.selected = new Set(); this.anchor = null; this.show(null); this.error = null; this.limited = false;
       this.loading = false;
       if (saved?.file) this.show(saved.file, cx);
     }
@@ -209,6 +213,7 @@ export default class Files extends View {
           if (!this.current(context)) return;
           await this.loadFolder(path, context);
         }
+        this.pruneSelection();
         const top = await exec("git", ["rev-parse", "--show-toplevel"], { cwd, on }).catch(() => null);
         if (!this.current(context)) return;
         const marks = {};
@@ -259,14 +264,49 @@ export default class Files extends View {
         });
       }
     }
+    this.pruneSelection();
     cx.notify();
   }
 
-  copyPath(path, cx, kind = "path") {
-    const text = kind === "relative" ? relativePath(this.root, path) : kind === "name" ? path.split("/").pop() : absolutePath(this.root, path);
+  visiblePaths(prefix, depth, out) {
+    if (out.length >= TOTAL || depth > 40) return out;
+    for (const entry of this.entries.get(prefix) ?? []) {
+      if (out.length >= TOTAL) break;
+      const path = prefix ? `${prefix}/${entry.name}` : entry.name;
+      out.push(path);
+      if (entry.dir && this.folders.has(path)) this.visiblePaths(path, depth + 1, out);
+    }
+    return out;
+  }
+
+  knownPaths() {
+    const out = new Set();
+    const walk = (prefix, depth) => {
+      if (depth > 40) return;
+      for (const entry of this.entries.get(prefix) ?? []) {
+        const path = prefix ? `${prefix}/${entry.name}` : entry.name;
+        out.add(path);
+        if (entry.dir && this.folders.has(path)) walk(path, depth + 1);
+      }
+    };
+    walk("", 0);
+    return out;
+  }
+
+  pruneSelection() {
+    const known = this.knownPaths();
+    let changed = false;
+    for (const path of [...this.selected]) if (!known.has(path)) { this.selected.delete(path); changed = true; }
+    if (this.anchor && !known.has(this.anchor)) { this.anchor = null; changed = true; }
+    return changed;
+  }
+
+  copyPaths(rels, cx, kind = "path") {
+    if (!rels.length) return "";
+    const text = rels.map(rel => kind === "relative" ? relativePath(this.root, rel) : kind === "name" ? nameOf(rel) : absolutePath(this.root, rel)).join("\n");
     cx.write_to_clipboard(text);
-    const token = {};
-    this.copied = { path, token };
+    const key = rels.join("\n"), token = {};
+    this.copied = { key, token };
     cx.notify();
     cx.spawn(async cx => {
       await cx.sleep(1500);
@@ -275,17 +315,93 @@ export default class Files extends View {
     return text;
   }
 
-  openMenu(path, name, cx) {
+  copyPath(path, cx, kind = "path") {
+    return this.copyPaths([path], cx, kind);
+  }
+
+  showCopyMenu(rels, cx) {
+    if (!this.root || !rels.length) return;
+    openOverlay({ mod: "files", kind: "popup", width: 240, props: { menu: { root: this.root, rel: rels[0], name: nameOf(rels[0]), rels } } });
+  }
+
+  openMenu(path, cx) {
     cx.stop_propagation();
     if (!this.root) return;
+    if (this.selected.size && !this.selected.has(path)) {
+      this.selected = new Set([path]);
+      this.anchor = path;
+      cx.notify();
+    }
     const rels = this.selected.has(path) && this.selected.size > 1 ? [...this.selected] : [path];
-    openOverlay({ mod: "files", kind: "popup", width: 240, props: { menu: { root: this.root, rel: path, name, rels } } });
+    this.showCopyMenu(rels, cx);
   }
 
   select(path, cx) {
     if (this.selected.has(path)) this.selected.delete(path);
     else this.selected.add(path);
     cx.notify();
+  }
+
+  clearSelection(cx) {
+    if (!this.selected.size) return;
+    this.selected.clear();
+    this.anchor = null;
+    cx.notify();
+  }
+
+  clickRow(path, entry, e, cx) {
+    this.handle?.focus();
+    const primary = primaryModifier(e);
+    if (e.modifiers?.shift) {
+      const list = this.visiblePaths("", 0, []), to = list.indexOf(path);
+      let from = this.anchor ? list.indexOf(this.anchor) : -1;
+      if (from === -1 && this.selected.size) {
+        const first = list.find(p => this.selected.has(p));
+        if (first !== undefined) from = list.indexOf(first);
+      }
+      if (to !== -1 && from !== -1) {
+        if (!primary) this.selected = new Set();
+        for (const p of list.slice(Math.min(from, to), Math.max(from, to) + 1)) this.selected.add(p);
+      } else {
+        if (!primary) this.selected = new Set();
+        this.selected.add(path);
+        if (from === -1) this.anchor = path;
+      }
+      cx.notify();
+      return;
+    }
+    if (primary) {
+      this.select(path, cx);
+      this.anchor = path;
+      return;
+    }
+    if (this.selected.size) { this.selected.clear(); cx.notify(); }
+    this.anchor = null;
+    return entry.dir ? this.toggle(path, cx) : this.show(path, cx);
+  }
+
+  onKey(e, cx) {
+    if (this.file) return;
+    const key = e.key?.toLowerCase();
+    if (key === "escape") {
+      if (!this.selected.size) return;
+      this.clearSelection(cx);
+      cx.stop_propagation();
+      return;
+    }
+    if (!primaryModifier(e)) return;
+    if (key === "a") {
+      const all = this.visiblePaths("", 0, []);
+      if (!all.length) return;
+      this.selected = new Set(all);
+      this.anchor = all[0];
+      cx.notify();
+      cx.stop_propagation();
+    } else if (key === "c") {
+      if (!this.selected.size) return;
+      this.copyPaths([...this.selected], cx);
+      cx.stop_propagation();
+    }
   }
 
   chooseMenuItem(index, cx) {
@@ -322,9 +438,7 @@ export default class Files extends View {
         .hover(s => s.bg(t.hover))
         .on_click((_e, cx) => { cx.stop_propagation(); this.chooseMenuItem(i, cx); })
         .child(div().flex_1().child(this.copiedItem === i ? "Copied" : it[0]))
-        // The exact text it copies: a file at the top of the folder shows its
-        // name here for both "relative path" and "name", which is the truth.
-        .child(div().flex_none().max_w(120).truncate().text_size(11).text_color(t.dim).child(it[1]))
+        .child(div().flex_none().max_w(120).truncate().text_size(11).text_color(t.dim).child(it[2]))
         .when(this.copiedItem === i, el => el.child(div().text_size(11).text_color(t.dim).child("✓")))));
   }
 
@@ -354,13 +468,8 @@ export default class Files extends View {
       const path = prefix ? `${prefix}/${entry.name}` : entry.name, open = this.folders.has(path), mark = this.marks[under(this.root, path)];
       out.push(h_flex().id(`file-${path}`).h(28).flex_none().pl(8 + depth * 18).pr(8).gap(7).items_center().rounded(7).cursor_pointer().hover(s => s.bg(t.hover))
         .when(this.selected.has(path), el => el.bg(t.selected))
-        .on_click((e, cx) => {
-          // Ctrl on Linux and Windows, Command on macOS: pick this row, open nothing.
-          if (e.modifiers?.control || e.modifiers?.platform) return this.select(path, cx);
-          if (this.selected.size) { this.selected.clear(); cx.notify(); }
-          return entry.dir ? this.toggle(path, cx) : this.show(path, cx);
-        })
-        .on_mouse_down("right", (_e, cx) => this.openMenu(path, entry.name, cx))
+        .on_click((e, cx) => this.clickRow(path, entry, e, cx))
+        .on_mouse_down("right", (_e, cx) => this.openMenu(path, cx))
         .child(entry.dir ? svg(`mods/files/chevron-${open ? "down" : "right"}.svg`).size(12).flex_none().text_color(t.dim) : div().w(12).flex_none())
         .child(svg(`mods/files/${entry.dir ? "folder" : "file"}.svg`).size(14).flex_none().text_color(t.muted))
         .child(div().flex_1().min_w(0).truncate().child(entry.name))
@@ -377,20 +486,27 @@ export default class Files extends View {
     const t = theme();
     const font = this.code ? settings() : null;
     const bare = props()?.bare === true;
-    return v_flex().id("files").size_full().min_h(0).overflow_hidden().text_color(t.foreground).text_size(13)
+    const targets = this.selected.size ? [...this.selected] : this.file ? [this.file] : [];
+    const copyKey = targets.join("\n"), copied = Boolean(targets.length) && this.copied?.key === copyKey;
+    const summary = this.selected.size ? `${this.selected.size} selected` : this.file ?? this.root?.split(/[\\/]/).pop() ?? "";
+    return v_flex().id("files").track_focus(this.handle).on_key_down((e, cx) => this.onKey(e, cx)).size_full().min_h(0).overflow_hidden().text_color(t.foreground).text_size(13)
       .when(!bare, el => el.rounded(10).bg(t.background).border_1().border_color(t.border))
       .child(h_flex().h(bare ? 32 : 42).flex_none().px(14).gap(8).items_center()
         .when(bare, el => el.text_size(12.5))
         .when(!bare, el => el.border_b(1).border_color(t.border))
         .when(Boolean(this.file), el => el.child(div().id("files-back").w(20).cursor_pointer().text_color(t.muted).on_click((_e, cx) => { this.show(null); cx.notify(); }).child("←")))
         .child((bare ? div().font_medium() : div().font_semibold()).child("Files"))
-        .child(div().flex_1().min_w(0).truncate().text_right().text_size(bare ? 12.5 : 12).text_color(t.dim).child(this.selected.size > 1 ? `${this.selected.size} selected` : this.file ?? this.root?.split(/[\\/]/).pop() ?? ""))
-        .when(Boolean(this.file), el => el.child(div().id("files-copy-path").flex_none().px(7).py(3).rounded(5).text_size(11)
-          .text_color(this.copied?.path === this.file ? t.ansi2 : t.muted).cursor_pointer()
-          .tooltip(absolutePath(this.root, this.file)).hover(s => s.bg(t.hover).text_color(t.foreground))
-          .on_click((_e, cx) => { cx.stop_propagation(); this.copyPath(this.file, cx); })
-          .child(this.copied?.path === this.file ? "Copied" : "Copy path"))))
-      .when(!this.file, el => el.child(v_flex().id("files-tree").flex_1().min_h(0).overflow_y_scrollbar().p(6).children(this.rows("", 0, [], t))
+        .child(div().flex_1().min_w(0).truncate().text_right().text_size(bare ? 12.5 : 12).text_color(t.dim).child(summary))
+        .when(targets.length > 0, el => el.child(div().id("files-copy-path").flex_none().px(7).py(3).rounded(5).text_size(11)
+          .text_color(copied ? t.ansi2 : t.muted).cursor_pointer()
+          .tooltip(targets.map(rel => absolutePath(this.root, rel)).join("\n")).hover(s => s.bg(t.hover).text_color(t.foreground))
+          .on_click((_e, cx) => { cx.stop_propagation(); this.copyPaths(targets, cx); })
+          .child(copied ? "Copied" : targets.length > 1 ? "Copy paths" : "Copy path")))
+        .when(targets.length > 0, el => el.child(div().id("files-copy-menu").flex_none().px(6).py(3).rounded(5).text_size(11).text_color(t.muted).cursor_pointer()
+          .hover(s => s.bg(t.hover).text_color(t.foreground))
+          .on_click((_e, cx) => { cx.stop_propagation(); this.showCopyMenu(targets, cx); })
+          .child("▾"))))
+      .when(!this.file, el => el.child(v_flex().id("files-tree").flex_1().min_h(0).overflow_y_scrollbar().p(6).on_mouse_down("left", (_e, _cx) => this.handle?.focus()).on_mouse_down_out((_e, cx) => this.clearSelection(cx)).children(this.rows("", 0, [], t))
         .when(Boolean(this.error) || !this.entries.get("")?.length, el => el.child(div().p(8).text_size(12).text_color(t.dim).child(this.error || (this.loading ? "Loading files…" : this.root ? "No files" : "No folder"))))
         .when(this.limited, el => el.child(div().p(8).text_size(11).text_color(t.dim).child("File list limited to 500 entries per folder and 5,000 total")))))
       .when(Boolean(this.file), el => el.child(this.code

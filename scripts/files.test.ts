@@ -223,6 +223,12 @@ test("Files copy menu starts with nothing selected, so hovering does not light t
 });
 
 test("Files copies every selected row, one path per line", () => {
+  expect(menuItems({ root: "/home/me/proj", rels: ["src/a.ts", "docs/b.md"] }).map(item => item[0])).toEqual([
+    "Copy paths", "Copy relative paths", "Copy names",
+  ]);
+  expect(menuItems({ root: "/home/me/proj", rels: ["src/a.ts", "docs/b.md"] }).map(item => item[2])).toEqual([
+    "2 paths", "2 paths", "2 paths",
+  ]);
   expect(menuItems({ root: "/home/me/proj", rels: ["src/a.ts", "docs/b.md"] }).map(item => item[1])).toEqual([
     "/home/me/proj/src/a.ts\n/home/me/proj/docs/b.md",
     "src/a.ts\ndocs/b.md",
@@ -253,8 +259,8 @@ test("Files selects rows with Ctrl-click, without opening them", () => {
     },
   });
   const overlays: any[] = [];
-  const Files = new Function("View", "h_flex", "div", "svg", "openOverlay", `${source.replace(/^import .*;$/gm, "").replace("export default class", "class")}; return Files;`)(
-    class {}, el, el, el, (value: any) => overlays.push(value),
+  const Files = new Function("View", "h_flex", "div", "svg", "openOverlay", "window", `${source.replace(/^import .*;$/gm, "").replace("export default class", "class")}; return Files;`)(
+    class {}, el, el, el, (value: any) => overlays.push(value), () => ({ platform: "linux" }),
   );
   const files = new Files();
   files.root = "/proj";
@@ -279,8 +285,78 @@ test("Files selects rows with Ctrl-click, without opening them", () => {
   rightClicks.get("file-a.ts")!({}, cx);
   rightClicks.get("file-b.md")!({}, cx);
   expect(overlays.map(overlay => overlay.props.menu.rels)).toEqual([["a.ts", "src"], ["b.md"]]);
+  expect([...files.selected]).toEqual(["b.md"]);
 
   // A plain click clears the selection first, then opens the row as before.
   clicks.get("file-b.md")!({ modifiers: { control: false, platform: false } }, cx);
   expect(files.selected.size).toBe(0);
+});
+
+test("Files handles selection shortcuts, ranges and stale paths", () => {
+  const load = (platform: string) => new Function("View", "window", `${source.replace(/^import .*;$/gm, "").replace("export default class", "class")}; return Files;`)(
+    class {}, () => ({ platform }),
+  );
+  const Files = load("linux");
+  const files = new Files();
+  files.root = "/proj";
+  files.entries = new Map([["", [{ name: "a.ts", dir: false }, { name: "b.md", dir: false }, { name: "src", dir: true }]], ["src", [{ name: "c.ts", dir: false }]]]);
+  files.folders = new Set(["src"]);
+  files.selected = new Set();
+  files.anchor = null;
+  const copied: string[] = [], notes: number[] = [];
+  const cx: any = { notify: () => notes.push(1), write_to_clipboard: (text: string) => copied.push(text), stop_propagation: () => {}, spawn: () => {} };
+  files.clickRow("a.ts", { name: "a.ts", dir: false }, { modifiers: { control: true } }, cx);
+  files.clickRow("b.md", { name: "b.md", dir: false }, { modifiers: { shift: true } }, cx);
+  expect([...files.selected]).toEqual(["a.ts", "b.md"]);
+  files.onKey({ key: "c", modifiers: { control: true } }, cx);
+  expect(copied).toEqual(["/proj/a.ts\n/proj/b.md"]);
+  files.onKey({ key: "escape", modifiers: {} }, cx);
+  expect(files.selected.size).toBe(0);
+  files.onKey({ key: "a", modifiers: { control: true } }, cx);
+  expect([...files.selected]).toEqual(["a.ts", "b.md", "src", "src/c.ts"]);
+  files.anchor = null;
+  files.clickRow("b.md", { name: "b.md", dir: false }, { modifiers: { shift: true } }, cx);
+  expect([...files.selected]).toEqual(["a.ts", "b.md"]);
+  files.entries.set("", [{ name: "a.ts", dir: false }]);
+  files.folders = new Set();
+  files.pruneSelection();
+  expect([...files.selected]).toEqual(["a.ts"]);
+  const MacFiles = load("macos");
+  const macFiles = new MacFiles();
+  Object.assign(macFiles, { root: "/proj", entries: files.entries, folders: new Set(), selected: new Set(), anchor: null });
+  macFiles.clickRow("a.ts", { name: "a.ts", dir: false }, { modifiers: { control: true } }, cx);
+  expect(macFiles.selected.size).toBe(0);
+  macFiles.clickRow("a.ts", { name: "a.ts", dir: false }, { modifiers: { platform: true } }, cx);
+  expect([...macFiles.selected]).toEqual(["a.ts"]);
+});
+
+test("Files clears the selection when clicking outside the file tree", () => {
+  const out = new Map<string, (event: any, cx: any) => void>();
+  const el = (id?: string): any => new Proxy({}, {
+    get(_target, prop) {
+      if (prop === "id") return (value: string) => el(value);
+      if (prop === "when") return (on: any, build: any) => { if (on) build(el(id)); return el(id); };
+      if (prop === "on_mouse_down_out") return (handler: any) => { if (id) out.set(id, handler); return el(id); };
+      return () => el(id);
+    },
+  });
+  const theme = new Proxy({}, { get: () => "#000" });
+  const Files = new Function("View", "div", "svg", "v_flex", "h_flex", "Editor", "EditorState", "spaces", "panes", "focused", "theme", "settings", "window", "props", "openOverlay", "closeOverlay", `${source.replace(/^import .*;$/gm, "").replace("export default class", "class")}; return Files;`)(
+    class {}, el, el, el, el, el, {}, () => [{ id: "s", active: true, folder: "/proj" }], () => [{ pane: "p", cwd: "/proj" }], () => ({ space: "s", tab: "t", pane: "p", terminal: null, cwd: "/proj" }), () => theme, () => ({}), () => ({ active: false }), () => ({}), () => "", () => {},
+  );
+  const files = new Files();
+  files.context = { key: JSON.stringify({ cwd: "/proj", on: null, space: "s" }), cwd: "/proj", on: null, dirtyAt: 0 };
+  files.root = "/proj";
+  files.entries = new Map([["", []]]);
+  files.folders = new Set();
+  files.pending = new Set();
+  files.marks = {};
+  files.selected = new Set(["a.ts"]);
+  const notes: number[] = [];
+  const cx: any = { notify: () => notes.push(1) };
+  files.render(cx);
+  expect(out.has("files-tree")).toBe(true);
+  out.get("files-tree")!({}, cx);
+  expect(files.selected.size).toBe(0);
+  expect(notes.length).toBe(1);
 });
